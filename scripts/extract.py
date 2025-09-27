@@ -6,6 +6,8 @@
 
 import argparse
 import pathlib
+import pickle
+from typing import Any, Dict
 
 import torch
 
@@ -22,6 +24,14 @@ def create_parser():
         type=str,
         help="PyTorch model file OR name of pretrained model to download (see README for models)",
     )
+
+    parser.add_argument(
+        "--finetuned_checkpoint",
+        type=pathlib.Path,
+        default=None,
+        help="Path to a fine-tuned checkpoint to overlay on the pretrained model",
+    )
+
     parser.add_argument(
         "fasta_file",
         type=pathlib.Path,
@@ -30,7 +40,10 @@ def create_parser():
     parser.add_argument(
         "output_dir",
         type=pathlib.Path,
-        help="output directory for extracted representations",
+        help=(
+            "Output destination. Default: a directory for per-sequence .pt files. "
+            "If --merge_embeddings is set: this is treated as a SINGLE .pkl file path."
+        ),
     )
 
     parser.add_argument("--toks_per_batch", type=int, default=4096, help="maximum batch size")
@@ -57,11 +70,50 @@ def create_parser():
     )
 
     parser.add_argument("--nogpu", action="store_true", help="Do not use GPU even if available")
+
+    parser.add_argument(
+        "--merge_embeddings",
+        action="store_true",
+        help="If set, write a single .pkl (at the path given by output_dir) instead of one .pt per sequence",
+    )
+
     return parser
+
+
+def _load_finetuned_into(model, ckpt_path: pathlib.Path):
+
+    ckpt = torch.load(str(ckpt_path), map_location="cpu")
+    # unwrap common trainer formats
+    if isinstance(ckpt, dict) and "state_dict" in ckpt:
+        sd = ckpt["state_dict"]
+    elif isinstance(ckpt, dict) and "model_state_dict" in ckpt:
+        sd = ckpt["model_state_dict"]
+    else:
+        sd = ckpt
+
+    def remap(layers: dict) -> dict:
+        new_state_dict = {}
+        for name, param in layers.items():
+            parts = name.split(".")
+            new_name = ".".join(parts[1:]) if len(parts) > 1 else name
+            new_state_dict[new_name] = param
+        return new_state_dict
+
+    cleaned = remap(sd)
+    missing, unexpected = model.load_state_dict(cleaned, strict=False)
+    print(f"[extract] loaded fine-tuned weights from {ckpt_path} (remap: dropped first segment of each key)")
+    if missing:
+        print(f"[extract]   missing keys: {len(missing)}")
+    if unexpected:
+        print(f"[extract]   unexpected keys: {len(unexpected)}")
 
 
 def run(args):
     model, alphabet = pretrained.load_model_and_alphabet(args.model_location)
+
+    if args.finetuned_checkpoint is not None:
+        _load_finetuned_into(model, args.finetuned_checkpoint)
+
     model.eval()
     if isinstance(model, MSATransformer):
         raise ValueError(
@@ -78,7 +130,34 @@ def run(args):
     )
     print(f"Read {args.fasta_file} with {len(dataset)} sequences")
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    # If merging, treat output_dir as a file path (original behavior)
+    merge_mode = bool(args.merge_embeddings)
+    if merge_mode:
+        merged_path = args.output_dir
+
+        if merged_path.exists() and merged_path.is_dir():
+            # User gave a directory -> write default file inside it
+            merged_path = merged_path / "embeddings_merged.pkl"
+        elif merged_path.suffix.lower() != ".pkl":
+            # Path looks like a file without .pkl (or a non-existent directory name without a dot)
+            # Treat as a file and append .pkl
+            merged_path = merged_path.with_suffix(".pkl")
+
+        merged_path.parent.mkdir(parents=True, exist_ok=True)
+        merged_payload = {
+            "metadata": {
+                "model_location": args.model_location,
+                "finetuned_checkpoint": str(args.finetuned_checkpoint) if args.finetuned_checkpoint else None,
+                "repr_layers": args.repr_layers,
+                "include": args.include,
+                "truncation_seq_length": args.truncation_seq_length,
+            },
+            "embeddings": {},
+        }
+        print(f"[merge] collecting all embeddings into single pickle: {merged_path}")
+    else:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+
     return_contacts = "contacts" in args.include
 
     assert all(-(model.num_layers + 1) <= i <= model.num_layers for i in args.repr_layers)
@@ -102,8 +181,7 @@ def run(args):
                 contacts = out["contacts"].to(device="cpu")
 
             for i, label in enumerate(labels):
-                args.output_file = args.output_dir / f"{label}.pt"
-                args.output_file.parent.mkdir(parents=True, exist_ok=True)
+
                 result = {"label": label}
                 truncate_len = min(args.truncation_seq_length, len(strs[i]))
                 # Call clone on tensors to ensure tensors are not views into a larger representation
@@ -125,10 +203,19 @@ def run(args):
                 if return_contacts:
                     result["contacts"] = contacts[i, : truncate_len, : truncate_len].clone()
 
-                torch.save(
-                    result,
-                    args.output_file,
-                )
+                if merge_mode:
+                    merged_payload["embeddings"][label] = result
+                else:
+                    args.output_file = args.output_dir / f"{label}.pt"
+                    args.output_file.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save(result, args.output_file)
+
+
+    # Final write for merge mode (single .pkl)
+    if merge_mode:
+        with open(merged_path, "wb") as f:
+            pickle.dump(merged_payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+        print(f"[merge] wrote merged pickle with {len(merged_payload['embeddings'])} entries to {merged_path}")
 
 
 def main():
